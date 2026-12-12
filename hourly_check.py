@@ -4,8 +4,8 @@
 # @brief          仁川国際空港 貨物スケジュール 時間ごと変更検知システム
 # @author         Kidera Shunsuke
 # @date           2025/11/01
-# $Version:       2.00
-# $Revision:      2026/11/12
+# $Version:       2.02
+# $Revision:      2026/12/12
 # @note           1時間ごとに実行し、前回データとの差分を検出してDiscord通知
 #                 出発便・到着便それぞれ独立して変更を検出
 #                 変更がない場合は通知をスキップすることで無駄な通知を削減
@@ -21,6 +21,14 @@
 #                 - 🆕 追加: 前回すでに監視していた日付に、新しい便が現れた
 #                 - 🗑️ 削除: 監視中の日付から便が消えた（.env の ICN_NOTIFY_REMOVED=0 で通知しない）
 #                 - 🔔 日付変更: 同じ便名で「削除」と「追加」が前後 1 日以内に同時に起きた場合は 1 件にまとめる
+#
+#                 【通知条件】（上の変更のうち、次の条件を満たすものだけを通知）
+#                 - 出発便: 早発と 15 分以内の遅れは通知しない。それ以外（16 分以上の遅れ・欠航・
+#                   追加・削除・予定時刻の変更など）は通知（.env の ICN_DEPARTURE_IGNORE_MIN で変更可）
+#                 - 到着便: 予定より 1 時間以上の遅れと欠航だけ通知。削除・定刻・早着は通知しない
+#                   （.env の ICN_ARRIVAL_DELAY_MIN で変更可）
+#                 - 条件を満たさない変更は通知しないが、キャッシュは更新する（同じ内容で再通知しない）
+#                 - 初回実行の一覧通知は対象外（全便を通知）
 #
 #                 【変更として扱わないもの】
 #                 - 監視期間が 1 日進んだことで新しく見えるようになった便 / 期間外に出た便
@@ -48,6 +56,8 @@
 #                                      ・監視期間を「前日〜6 日後」に拡大（日付をまたいだ出発・到着を拾う）
 #                                      ・通知に失敗した便は前回データを残し、次回もう一度通知する
 #                                      ・キャッシュ形式を変更（監視済みの日付を一緒に保存。旧形式も読み込み可）
+#                 v2.01 (2026/12/12) - 到着便は予定より 1 時間以上遅れる場合のみ通知（ICN_ARRIVAL_DELAY_MIN）
+#                 v2.02 (2026/12/12) - 到着便の欠航は通知、出発便は早発・15 分以内の遅れを通知しない（ICN_DEPARTURE_IGNORE_MIN）
 # Copyright (c) 2025-2026. All Rights reserved.
 #
 # -----------------------------------------------------------------------------------#
@@ -89,6 +99,14 @@ LOOKBACK_DAYS = 1                                  # 何日前から監視する
 LOOKAHEAD_DAYS = 6                                 # 何日後まで監視するか
 MOVE_MAX_DAYS = 1                                  # 「削除 + 追加」を日付変更とみなす日付差の上限（日）
 NOTIFY_REMOVED = os.getenv('ICN_NOTIFY_REMOVED', '1').strip().lower() not in ('0', 'false', 'no', 'off')  # 削除を通知するか
+try:
+    ARRIVAL_DELAY_MIN = int(os.getenv('ICN_ARRIVAL_DELAY_MIN', '60').strip())   # 到着便を通知する遅れの下限（分）。0 以下で全変更を通知
+except ValueError:
+    ARRIVAL_DELAY_MIN = 60
+try:
+    DEPARTURE_IGNORE_MIN = int(os.getenv('ICN_DEPARTURE_IGNORE_MIN', '15').strip())  # 出発便でこの分数以内の遅れ・早発は通知しない。負で全変更を通知
+except ValueError:
+    DEPARTURE_IGNORE_MIN = 15
 
 # 対象（フライトタイプ, 表示名, キャッシュファイル）
 DIRECTIONS = [
@@ -426,6 +444,93 @@ def describe_change(change):
 
 
 # ======================================================================================#
+# @function name:   delay_minutes
+# @function start
+def delay_minutes(row, flight_type, now=None):
+    """
+    ----------------------------------------------------------------------
+    関数概要：1 便の「予定に対する遅れ（分）」を返す
+    - 最新時刻（見込み・実績）- 予定時刻。日付またぎは flight_state の補正に従う
+    - 出発/到着済みで最新時刻なし（定刻どおり）は 0
+    - 欠航・予定どおり（未出発/未到着で最新時刻なし）・予定時刻なしは None
+    ----------------------------------------------------------------------
+    Args:
+        - row -> dict --- 1 便分のデータ
+        - flight_type -> str --- フライトタイプ ('departure' or 'arrival')
+        - now -> datetime | None --- 現在時刻（実績時刻の日付ずれ補正に使う）
+    ----------------------------------------------------------------------
+    Returns:
+        - minutes -> float | None --- 遅れ（分。早発・早着はマイナス）
+    ----------------------------------------------------------------------
+    Notes:
+        - author         Kidera-Shunsuke
+        - revision       v2.01 (2026/12/12) - 新規作成（arrival_delay_minutes）
+        - revision       v2.02 (2026/12/12) - 出発便にも対応、定刻どおりの出発/到着済みを 0 分とする
+    ----------------------------------------------------------------------
+    """
+    st = IncheonCargoScraper.flight_state(row, flight_type, now=now)
+    if st['phase'] == 'cancelled' or st['sched_dt'] is None:
+        return None
+    if st['latest_dt'] is None:
+        return 0.0 if st['phase'] == 'done' else None
+    return (st['latest_dt'] - st['sched_dt']).total_seconds() / 60
+
+
+# @function name:   delay_minutes
+# @function end
+# ======================================================================================#
+
+
+# ======================================================================================#
+# @function name:   should_notify
+# @function start
+def should_notify(change, now=None):
+    """
+    ----------------------------------------------------------------------
+    関数概要：周期実行で検出した変更を通知するかどうかを判定する
+    - 出発便: 早発と DEPARTURE_IGNORE_MIN 分以内の遅れは通知しない。それ以外は通知
+              （欠航・削除・予定時刻だけの変更・遅れの見込みが消えた場合などは通知）
+    - 到着便: 欠航は通知。削除は通知しない。
+              それ以外は最新時刻が予定より ARRIVAL_DELAY_MIN 分以上遅い場合だけ通知
+    - 判定は変更後の状態で行う（削除は変更後が無いので変更前の状態）
+    - しきい値が負（出発）/ 0 以下（到着）のときは、その方向の変更をすべて通知
+    ----------------------------------------------------------------------
+    Args:
+        - change -> dict --- compare_data が返した変更情報
+        - now -> datetime | None --- 現在時刻
+    ----------------------------------------------------------------------
+    Returns:
+        - notify -> bool --- 通知する場合 True
+    ----------------------------------------------------------------------
+    Notes:
+        - author         Kidera-Shunsuke
+        - revision       v2.01 (2026/12/12) - 新規作成（到着便は 1 時間以上の遅れのみ）
+        - revision       v2.02 (2026/12/12) - 到着便の欠航を通知、出発便の早発・15 分以内の遅れを通知しない
+    ----------------------------------------------------------------------
+    """
+    flight_type, row = change['flight_type'], change['row']
+    if flight_type == 'departure':
+        if DEPARTURE_IGNORE_MIN < 0 or change['kind'] == 'removed':
+            return True
+        delay = delay_minutes(row, flight_type, now)
+        return delay is None or delay > DEPARTURE_IGNORE_MIN
+
+    if ARRIVAL_DELAY_MIN <= 0:
+        return True
+    if change['kind'] == 'removed':
+        return False
+    if IncheonCargoScraper.flight_state(row, flight_type)['phase'] == 'cancelled':
+        return True
+    delay = delay_minutes(row, flight_type, now)
+    return delay is not None and delay >= ARRIVAL_DELAY_MIN
+
+
+# @function name:   should_notify
+# @function end
+# ======================================================================================#
+
+
+# ======================================================================================#
 # @function name:   build_cache_flights
 # @function start
 def build_cache_flights(current, carried, failed_changes, flight_type):
@@ -481,6 +586,7 @@ def main():
     - 前日〜6 日後のデータ（出発便・到着便）を取得
     - 前回データと比較
     - 変更があった便だけを 1 便 = 1 メッセージで Discord に個別通知
+      （出発便は早発・DEPARTURE_IGNORE_MIN 分以内の遅れを除く。到着便は ARRIVAL_DELAY_MIN 分以上の遅れと欠航のみ）
     - 初回実行（キャッシュなし）は対象期間の全便を一覧で 1 回通知
     ----------------------------------------------------------------------
     Args:
@@ -494,6 +600,8 @@ def main():
         - revision       v1.01 (2025/11/01) - 到着便対応追加
         - revision       v1.07 (2026/11/11) - 通知を Changi 通知と同一フォーマットに変更
         - revision       v2.00 (2026/11/12) - 変更があった便の個別通知に変更
+        - revision       v2.01 (2026/12/12) - 到着便の通知を 1 時間以上の遅れに限定
+        - revision       v2.02 (2026/12/12) - 到着便の欠航を通知、出発便の早発・小さな遅れを通知しない
     ----------------------------------------------------------------------
     """
 
@@ -589,12 +697,24 @@ def main():
         print("=" * 60)
         sys.exit(0)
 
+    # 通知条件で絞り込む（should_notify 参照）
+    notify_changes = []
+    skipped_changes = []
+    for change in all_changes:
+        (notify_changes if should_notify(change, today) else skipped_changes).append(change)
+    if skipped_changes:
+        print(f"\n通知条件（出発: 早発・{DEPARTURE_IGNORE_MIN}分以内の遅れは除外 / 到着: {ARRIVAL_DELAY_MIN}分以上の遅れ・欠航のみ）により通知しない変更: {len(skipped_changes)}件")
+        for change in skipped_changes:
+            print(f"  {describe_change(change)}")
+
     # 変更があった便を個別に通知
     failed_changes = []
-    if all_changes:
-        print(f"\n変更が検出されました。Discordに個別通知を送信します...（{len(all_changes)}件）")
-        results = scraper.send_change_notifications(all_changes, 'NGO')
-        failed_changes = [change for change, ok in zip(all_changes, results) if not ok]
+    if notify_changes:
+        print(f"\n変更が検出されました。Discordに個別通知を送信します...（{len(notify_changes)}件）")
+        results = scraper.send_change_notifications(notify_changes, 'NGO')
+        failed_changes = [change for change, ok in zip(notify_changes, results) if not ok]
+    elif all_changes:
+        print("\n通知対象の変更がないため、通知をスキップします")
     else:
         print("\n変更がないため、通知をスキップします")
 
@@ -618,8 +738,10 @@ def main():
         print(f"! 通知に失敗した変更が {len(failed_changes)}件あります（次回のチェックで再通知します）")
         print("=" * 60)
         sys.exit(1)
-    if all_changes:
-        print(f"✓ 変更を検出し、{len(all_changes)}件を個別に通知しました")
+    if notify_changes:
+        print(f"✓ 変更を検出し、{len(notify_changes)}件を個別に通知しました")
+    elif all_changes:
+        print(f"✓ チェック完了（変更 {len(all_changes)}件はいずれも通知対象外）")
     else:
         print("✓ チェック完了（変更なし）")
     print("=" * 60)
